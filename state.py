@@ -8,5 +8,7 @@ class AgentState(TypedDict):
     context_gathered: str
     review_draft: str
     reflection_feedback: str
+    reflection_score: int
+    reflection_loops: int
     messages: Annotated[List[dict], operator.add]
     is_finished: bool
