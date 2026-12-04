@@ -17,6 +17,7 @@ if __name__ == "__main__":
 
     initial_state = {
         "pr_diff": MOCK_PR_DIFF,
+        "files_to_review": [],
         "context_gathered": "",
         "review_draft": "",
         "reflection_feedback": "",
@@ -24,8 +25,11 @@ if __name__ == "__main__":
         "is_finished": False,
     }
 
-    print("🚀 Running AutoReview LangGraph...")
+    print("🚀 Running Deterministic AutoReview LangGraph...")
     final_state = app.invoke(initial_state)
+
+    print("\n--- Files to Review ---")
+    print(final_state["files_to_review"])
 
     print("\n--- Context Gathered ---")
     print(final_state["context_gathered"] or "(none)")
