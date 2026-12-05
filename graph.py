@@ -68,8 +68,15 @@ def gather_context(state: AgentState) -> dict:
     }
 
 
+def _add_line_numbers(text: str) -> str:
+    """Adds 1-based line numbers to context so the reviewer can cite exact lines."""
+    if not text:
+        return "(none)"
+    return "\n".join(f"{i}: {line}" for i, line in enumerate(text.splitlines(), start=1))
+
+
 def draft_review(state: AgentState) -> dict:
-    """Drafts or revises the code review using the diff, context, and any reflection feedback."""
+    """Drafts or revises the code review using strict grounding to prevent hallucinations."""
     feedback_section = ""
     if state.get("reflection_feedback"):
         feedback_section = (
@@ -77,21 +84,27 @@ def draft_review(state: AgentState) -> dict:
             f"### Critic Feedback (address these points)\n{state['reflection_feedback']}"
         )
 
+    numbered_context = _add_line_numbers(state.get("context_gathered", ""))
+
     messages = [
         {
             "role": "system",
             "content": (
-                "You are AutoReview, an expert PR code reviewer. "
-                "Analyze the PR diff alongside the full file context provided, "
-                "and write a concise, actionable code review highlighting real bugs, "
-                "security risks, and performance issues. Avoid pedantic style nitpicks."
+                "You are AutoReview, a strict, evidence-based PR code reviewer.\n"
+                "RULES:\n"
+                "1. You MUST only review the actual code shown in the diff and context.\n"
+                "2. DO NOT invent issues that aren't in the code.\n"
+                "3. Focus on REAL security vulnerabilities, performance issues, and bugs.\n"
+                "4. If you're unsure about something, say 'I need more context' instead of guessing.\n"
+                "5. Verification step: For EVERY issue you report, you MUST list the exact line number(s) "
+                "and quote the offending code snippet."
             ),
         },
         {
             "role": "user",
             "content": (
                 f"### PR Diff\n```diff\n{state['pr_diff']}\n```\n\n"
-                f"### Full File Context\n{state['context_gathered'] or '(none)'}"
+                f"### Full File Context (with line numbers)\n{numbered_context}"
                 f"{feedback_section}"
             ),
         },
@@ -109,43 +122,78 @@ def draft_review(state: AgentState) -> dict:
     }
 
 
-def _parse_reflection_json(raw_text: str) -> tuple[int, str]:
-    """Extracts score (0-10) and feedback from the critic's response."""
+def _parse_reflection_response(raw_text: str) -> tuple[int, int, str]:
+    """Extracts score, hallucination_score, and feedback from JSON or simpler fallback format."""
     cleaned = raw_text.strip()
-    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
-    if fence_match:
-        cleaned = fence_match.group(1)
 
-    try:
-        data = json.loads(cleaned)
-        score = int(data.get("score", 5))
-        score = max(0, min(10, score))
-        feedback = str(data.get("feedback", "")).strip()
-        return score, feedback
-    except (json.JSONDecodeError, ValueError, TypeError):
-        return 7, f"Critic returned non-JSON output; accepting draft. Raw: {raw_text[:200]}"
+    # 1. Try extracting JSON object (even if wrapped in markdown code blocks)
+    json_match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+    if json_match:
+        try:
+            data = json.loads(json_match.group(0))
+            print(f"[DEBUG reflect] Parsed JSON: {data}")
+            score = max(0, min(10, int(data.get("score", 5))))
+            hallucination_score = max(0, min(10, int(data.get("hallucination_score", score))))
+            feedback = str(data.get("feedback", "")).strip()
+            return score, hallucination_score, feedback
+        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+            print(f"[DEBUG reflect] JSON parsing failed: {exc}")
+    else:
+        print("[DEBUG reflect] No JSON object found in response.")
+
+    # 2. Fallback: ask the LLM for a simpler key-value format
+    fallback_resp = client.chat.completions.create(
+        model=MODEL_NAME,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "Convert the following critique into this exact 3-line format:\n"
+                    "Score: <int 0-10>\n"
+                    "Hallucination Score: <int 0-10>\n"
+                    "Feedback: <one-line summary>"
+                ),
+            },
+            {"role": "user", "content": raw_text},
+        ],
+    )
+    fallback_text = fallback_resp.choices[0].message.content or ""
+    print(f"[DEBUG reflect] Fallback response:\n{fallback_text}")
+
+    score_m = re.search(r"Score:\s*(\d+)", fallback_text, re.IGNORECASE)
+    hall_m = re.search(r"Hallucination Score:\s*(\d+)", fallback_text, re.IGNORECASE)
+    fb_m = re.search(r"Feedback:\s*(.+)", fallback_text, re.IGNORECASE | re.DOTALL)
+
+    score = max(0, min(10, int(score_m.group(1)))) if score_m else 5
+    hallucination_score = max(0, min(10, int(hall_m.group(1)))) if hall_m else score
+    feedback = fb_m.group(1).strip() if fb_m else fallback_text.strip()
+    return score, hallucination_score, feedback
 
 
 def reflect(state: AgentState) -> dict:
-    """Critiques the draft review for hallucinations, pedantry, missing context, and actionability."""
+    """Critiques the draft review, with strict hallucination and line-number verification."""
+    numbered_context = _add_line_numbers(state.get("context_gathered", ""))
+
     messages = [
         {
             "role": "system",
             "content": (
                 "You are a strict Code Review Critic. Evaluate the draft review against the PR diff "
-                "and full file context on four criteria:\n"
-                "1. Hallucinations (claiming bugs that don't exist)\n"
-                "2. Pedantry (focusing on style over logic/security/performance)\n"
-                "3. Missing context (ignoring relevant parts of the full file)\n"
-                "4. Actionability (clear, concrete fixes)\n\n"
-                "Respond ONLY with valid JSON: {\"score\": <int 0-10>, \"feedback\": \"<concise critique>\"}"
+                "and numbered file context:\n"
+                "1. Verify that every issue mentioned actually exists in the provided code.\n"
+                "2. Check that line numbers match the actual code.\n"
+                "3. Penalize heavily if the review mentions issues not present in the code.\n"
+                "4. Check that real security/performance/bug issues were not missed.\n\n"
+                "Respond ONLY with a valid JSON object (no markdown, no extra text):\n"
+                '{"score": <int 0-10>, "hallucination_score": <int 0-10 where 10 = zero hallucinations>, '
+                '"feedback": "<concise critique>"}'
             ),
         },
         {
             "role": "user",
             "content": (
                 f"### PR Diff\n```diff\n{state['pr_diff']}\n```\n\n"
-                f"### Full File Context\n{state['context_gathered'] or '(none)'}\n\n"
+                f"### Full File Context (with line numbers)\n{numbered_context}\n\n"
                 f"### Draft Review to Critique\n{state['review_draft']}"
             ),
         },
@@ -157,7 +205,13 @@ def reflect(state: AgentState) -> dict:
     )
 
     raw_text = response.choices[0].message.content or ""
-    score, feedback = _parse_reflection_json(raw_text)
+    print(f"\n[DEBUG reflect] Raw LLM response:\n{raw_text}\n")
+
+    score, hallucination_score, feedback = _parse_reflection_response(raw_text)
+    print(
+        f"[DEBUG reflect] Hallucination Check -> "
+        f"hallucination_score={hallucination_score}/10, overall_score={score}/10"
+    )
 
     return {
         "reflection_score": score,
