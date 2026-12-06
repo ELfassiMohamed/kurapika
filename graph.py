@@ -2,9 +2,9 @@ import os
 import json
 import re
 from pathlib import Path
-from typing import Literal
+from typing import Literal, List, Dict, Tuple
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import OpenAI, BadRequestError, UnprocessableEntityError
 from langgraph.graph import StateGraph, END
 from state import AgentState
 
@@ -20,7 +20,7 @@ MODEL_NAME = "Phi-4-mini-instruct"
 # --- 1. Graph Nodes ---
 def parse_diff(state: AgentState) -> dict:
     """Extracts modified file paths from the PR diff without calling the LLM."""
-    files = []
+    files: List[str] = []
     seen = set()
 
     for line in state["pr_diff"].splitlines():
@@ -40,51 +40,48 @@ def parse_diff(state: AgentState) -> dict:
 
 
 def gather_context(state: AgentState) -> dict:
-    """Reads the actual modified files from the local filesystem using pathlib."""
-    tool_messages = []
-    gathered_chunks = []
+    """Reads modified files from disk and builds line-numbered grounded context."""
+    raw_chunks: List[str] = []
+    numbered_chunks: List[str] = []
+    file_lines: Dict[str, List[str]] = {}
+    log_messages: List[dict] = []
 
     for idx, file_path in enumerate(state.get("files_to_review", [])):
         target = Path(file_path)
         try:
             content = target.read_text(encoding="utf-8")
+            lines = content.splitlines()
+            file_lines[file_path] = lines
+            numbered = "\n".join(f"{i:4d} | {line}" for i, line in enumerate(lines, start=1))
         except FileNotFoundError:
             content = f"Error: File '{file_path}' does not exist on disk."
+            file_lines[file_path] = []
+            numbered = content
         except OSError as exc:
             content = f"Error reading '{file_path}': {exc}"
+            file_lines[file_path] = []
+            numbered = content
 
-        gathered_chunks.append(f"--- {file_path} ---\n{content}")
-        tool_messages.append(
-            {
-                "role": "tool",
-                "tool_call_id": f"call_{idx}",
-                "content": content,
-            }
-        )
+        raw_chunks.append(f"--- {file_path} ---\n{content}")
+        numbered_chunks.append(f"=== {file_path} ===\n{numbered}")
+        log_messages.append({"role": "tool", "tool_call_id": f"call_{idx}", "content": content})
 
     return {
-        "messages": tool_messages,
-        "context_gathered": "\n".join(gathered_chunks).strip(),
+        "context_gathered": "\n".join(raw_chunks).strip(),
+        "numbered_context": "\n".join(numbered_chunks).strip(),
+        "file_lines": file_lines,
+        "messages": log_messages,
     }
 
 
-def _add_line_numbers(text: str) -> str:
-    """Adds 1-based line numbers to context so the reviewer can cite exact lines."""
-    if not text:
-        return "(none)"
-    return "\n".join(f"{i}: {line}" for i, line in enumerate(text.splitlines(), start=1))
-
-
 def draft_review(state: AgentState) -> dict:
-    """Drafts or revises the code review using strict grounding to prevent hallucinations."""
-    feedback_section = ""
+    """Stateless drafter: builds fresh messages from grounded state fields only."""
+    feedback_block = ""
     if state.get("reflection_feedback"):
-        feedback_section = (
-            f"\n\n### Previous Review Draft\n{state.get('review_draft', '')}\n\n"
-            f"### Critic Feedback (address these points)\n{state['reflection_feedback']}"
+        feedback_block = (
+            f"\n\n### Previous Draft\n{state.get('review_draft', '')}\n\n"
+            f"### Critic Feedback (fix every point)\n{state['reflection_feedback']}"
         )
-
-    numbered_context = _add_line_numbers(state.get("context_gathered", ""))
 
     messages = [
         {
@@ -92,20 +89,18 @@ def draft_review(state: AgentState) -> dict:
             "content": (
                 "You are AutoReview, a strict, evidence-based PR code reviewer.\n"
                 "RULES:\n"
-                "1. You MUST only review the actual code shown in the diff and context.\n"
-                "2. DO NOT invent issues that aren't in the code.\n"
-                "3. Focus on REAL security vulnerabilities, performance issues, and bugs.\n"
-                "4. If you're unsure about something, say 'I need more context' instead of guessing.\n"
-                "5. Verification step: For EVERY issue you report, you MUST list the exact line number(s) "
-                "and quote the offending code snippet."
+                "1. Only report issues that exist verbatim in the numbered file context or PR diff.\n"
+                "2. Cite every issue as `path:line` (e.g., `src/auth.py:10`) and quote the exact code.\n"
+                "3. Focus on real security vulnerabilities, bugs, and logic errors.\n"
+                "4. Do NOT invent functions, variables, or line numbers."
             ),
         },
         {
             "role": "user",
             "content": (
                 f"### PR Diff\n```diff\n{state['pr_diff']}\n```\n\n"
-                f"### Full File Context (with line numbers)\n{numbered_context}"
-                f"{feedback_section}"
+                f"### Numbered File Context\n{state['numbered_context'] or '(none)'}"
+                f"{feedback_block}"
             ),
         },
     ]
@@ -113,126 +108,200 @@ def draft_review(state: AgentState) -> dict:
     response = client.chat.completions.create(
         model=MODEL_NAME,
         messages=messages,
+        temperature=0.2,
     )
 
     review_text = response.choices[0].message.content or ""
     return {
-        "messages": [{"role": "assistant", "content": review_text}],
         "review_draft": review_text,
+        "messages": [{"role": "assistant", "content": review_text}],
     }
 
 
-def _parse_reflection_response(raw_text: str) -> tuple[int, int, str]:
-    """Extracts score, hallucination_score, and feedback from JSON or simpler fallback format."""
-    cleaned = raw_text.strip()
+# --- 2. Deterministic Hallucination Check (Pure Python, No LLM) ---
+def check_hallucinations(
+    draft: str,
+    file_lines: Dict[str, List[str]],
+    raw_context: str,
+) -> List[str]:
+    """Verifies path:line references and quoted code snippets against actual files."""
+    unverified: List[str] = []
 
-    # 1. Try extracting JSON object (even if wrapped in markdown code blocks)
+    # 1. Verify path:line references (e.g., src/auth.py:10)
+    for match in re.finditer(r"([\w./\\-]+\.py):(\d+)", draft):
+        path, line_str = match.group(1), match.group(2)
+        line_num = int(line_str)
+        if path not in file_lines:
+            unverified.append(f"Referenced unknown file `{path}:{line_num}`.")
+        elif line_num < 1 or line_num > len(file_lines[path]):
+            unverified.append(
+                f"Line {line_num} out of range for `{path}` (1-{len(file_lines[path])})."
+            )
+
+    # 2. Verify fenced code blocks
+    for block in re.findall(r"```(?:\w+)?\n(.*?)```", draft, re.DOTALL):
+        for line in block.splitlines():
+            stripped = line.strip()
+            if len(stripped) >= 12 and not stripped.startswith("#"):
+                if stripped not in raw_context:
+                    unverified.append(f"Fenced code not found verbatim in file: `{stripped}`")
+
+    # 3. Verify inline code snippets that look like code expressions
+    for inline in re.findall(r"`([^`\n]{12,})`", draft):
+        if any(ch in inline for ch in ("(", "=", "[", ".")) and ":" not in inline[:15]:
+            if inline not in raw_context:
+                unverified.append(f"Inline code not found verbatim in file: `{inline}`")
+
+    return list(dict.fromkeys(unverified))
+
+
+# --- 3. Robust Critic Output ---
+def _parse_critic_output(raw_text: str) -> Tuple[int, int, str]:
+    """Parses JSON or SCORE/HALLUCINATION/FEEDBACK line format. Raises ValueError on failure."""
+    cleaned = raw_text.strip()
     json_match = re.search(r"\{.*\}", cleaned, re.DOTALL)
     if json_match:
         try:
             data = json.loads(json_match.group(0))
-            print(f"[DEBUG reflect] Parsed JSON: {data}")
-            score = max(0, min(10, int(data.get("score", 5))))
-            hallucination_score = max(0, min(10, int(data.get("hallucination_score", score))))
+            score = max(0, min(10, int(data["score"])))
+            hall = max(0, min(10, int(data.get("hallucination_score", score))))
             feedback = str(data.get("feedback", "")).strip()
-            return score, hallucination_score, feedback
-        except (json.JSONDecodeError, ValueError, TypeError) as exc:
-            print(f"[DEBUG reflect] JSON parsing failed: {exc}")
-    else:
-        print("[DEBUG reflect] No JSON object found in response.")
+            return score, hall, feedback
+        except (json.JSONDecodeError, KeyError, ValueError, TypeError) as exc:
+            raise ValueError(f"Invalid JSON critic output: {exc}") from exc
 
-    # 2. Fallback: ask the LLM for a simpler key-value format
-    fallback_resp = client.chat.completions.create(
-        model=MODEL_NAME,
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "Convert the following critique into this exact 3-line format:\n"
-                    "Score: <int 0-10>\n"
-                    "Hallucination Score: <int 0-10>\n"
-                    "Feedback: <one-line summary>"
-                ),
-            },
-            {"role": "user", "content": raw_text},
-        ],
-    )
-    fallback_text = fallback_resp.choices[0].message.content or ""
-    print(f"[DEBUG reflect] Fallback response:\n{fallback_text}")
+    score_m = re.search(r"SCORE:\s*(\d+)", cleaned, re.IGNORECASE)
+    hall_m = re.search(r"HALLUCINATION:\s*(\d+)", cleaned, re.IGNORECASE)
+    fb_m = re.search(r"FEEDBACK:\s*(.+)", cleaned, re.IGNORECASE | re.DOTALL)
+    if score_m and hall_m and fb_m:
+        score = max(0, min(10, int(score_m.group(1))))
+        hall = max(0, min(10, int(hall_m.group(1))))
+        return score, hall, fb_m.group(1).strip()
 
-    score_m = re.search(r"Score:\s*(\d+)", fallback_text, re.IGNORECASE)
-    hall_m = re.search(r"Hallucination Score:\s*(\d+)", fallback_text, re.IGNORECASE)
-    fb_m = re.search(r"Feedback:\s*(.+)", fallback_text, re.IGNORECASE | re.DOTALL)
+    raise ValueError(f"Unparseable critic output: {cleaned[:200]}")
 
-    score = max(0, min(10, int(score_m.group(1)))) if score_m else 5
-    hallucination_score = max(0, min(10, int(hall_m.group(1)))) if hall_m else score
-    feedback = fb_m.group(1).strip() if fb_m else fallback_text.strip()
-    return score, hallucination_score, feedback
+
+def _call_critic(messages: List[dict]) -> str:
+    """Calls critic with json_object response_format, falling back if endpoint rejects it."""
+    try:
+        resp = client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=messages,
+            temperature=0.1,
+            response_format={"type": "json_object"},
+        )
+        return resp.choices[0].message.content or ""
+    except (BadRequestError, UnprocessableEntityError):
+        resp = client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=messages,
+            temperature=0.1,
+        )
+        return resp.choices[0].message.content or ""
 
 
 def reflect(state: AgentState) -> dict:
-    """Critiques the draft review, with strict hallucination and line-number verification."""
-    numbered_context = _add_line_numbers(state.get("context_gathered", ""))
+    """Stateless critic: runs deterministic hallucination check + LLM critique."""
+    draft = state.get("review_draft", "")
+    unverified = check_hallucinations(
+        draft,
+        state.get("file_lines", {}),
+        state.get("context_gathered", ""),
+    )
 
     messages = [
         {
             "role": "system",
             "content": (
-                "You are a strict Code Review Critic. Evaluate the draft review against the PR diff "
-                "and numbered file context:\n"
-                "1. Verify that every issue mentioned actually exists in the provided code.\n"
-                "2. Check that line numbers match the actual code.\n"
-                "3. Penalize heavily if the review mentions issues not present in the code.\n"
-                "4. Check that real security/performance/bug issues were not missed.\n\n"
-                "Respond ONLY with a valid JSON object (no markdown, no extra text):\n"
-                '{"score": <int 0-10>, "hallucination_score": <int 0-10 where 10 = zero hallucinations>, '
-                '"feedback": "<concise critique>"}'
+                "You are a strict Code Review Critic. Evaluate the draft review against the "
+                "numbered file context and PR diff.\n"
+                "Respond ONLY with valid JSON:\n"
+                '{"score": <int 0-10>, "hallucination_score": <int 0-10>, "feedback": "<concise critique>"}\n'
+                "If JSON is not possible, use:\n"
+                "SCORE: <0-10>\nHALLUCINATION: <0-10>\nFEEDBACK: <text>"
             ),
         },
         {
             "role": "user",
             "content": (
                 f"### PR Diff\n```diff\n{state['pr_diff']}\n```\n\n"
-                f"### Full File Context (with line numbers)\n{numbered_context}\n\n"
-                f"### Draft Review to Critique\n{state['review_draft']}"
+                f"### Numbered File Context\n{state['numbered_context']}\n\n"
+                f"### Draft Review\n{draft}"
             ),
         },
     ]
 
-    response = client.chat.completions.create(
-        model=MODEL_NAME,
-        messages=messages,
-    )
+    needs_human_review = False
+    try:
+        raw = _call_critic(messages)
+        score, hall_score, feedback = _parse_critic_output(raw)
+    except ValueError:
+        # Retry ONCE with stricter instruction
+        retry_messages = messages + [
+            {
+                "role": "user",
+                "content": (
+                    "Your previous response could not be parsed. "
+                    "Output ONLY these 3 lines and nothing else:\n"
+                    "SCORE: <0-10>\nHALLUCINATION: <0-10>\nFEEDBACK: <one-line critique>"
+                ),
+            }
+        ]
+        try:
+            raw_retry = _call_critic(retry_messages)
+            score, hall_score, feedback = _parse_critic_output(raw_retry)
+        except ValueError as exc:
+            score, hall_score = 0, 0
+            feedback = f"Critic parse failure (marked unverified): {exc}"
+            needs_human_review = True
 
-    raw_text = response.choices[0].message.content or ""
-    print(f"\n[DEBUG reflect] Raw LLM response:\n{raw_text}\n")
-
-    score, hallucination_score, feedback = _parse_reflection_response(raw_text)
-    print(
-        f"[DEBUG reflect] Hallucination Check -> "
-        f"hallucination_score={hallucination_score}/10, overall_score={score}/10"
-    )
+    if unverified:
+        score = min(score, 4)
+        hall_score = min(hall_score, 4)
+        unverified_note = "Unverified claims:\n- " + "\n- ".join(unverified)
+        feedback = f"{feedback}\n\n{unverified_note}".strip()
 
     return {
         "reflection_score": score,
+        "hallucination_score": hall_score,
+        "unverified_claims": unverified,
         "reflection_feedback": feedback,
         "reflection_loops": state.get("reflection_loops", 0) + 1,
+        "needs_human_review": needs_human_review,
     }
 
 
 def finalize(state: AgentState) -> dict:
-    """Marks the review workflow as finished."""
-    return {"is_finished": True}
+    """Marks the review workflow as finished, adding a banner if unverified."""
+    draft = state.get("review_draft", "")
+    needs_human = (
+        state.get("needs_human_review", False)
+        or state.get("reflection_score", 0) < 7
+        or bool(state.get("unverified_claims"))
+    )
+    if needs_human:
+        banner = "⚠️ [UNVERIFIED / NEEDS HUMAN REVIEW] ⚠️\n\n"
+        if not draft.startswith("⚠️"):
+            draft = banner + draft
+    return {
+        "review_draft": draft,
+        "needs_human_review": needs_human,
+        "is_finished": True,
+    }
 
 
-# --- 2. Conditional Routing ---
+# --- 4. Conditional Routing ---
 def route_after_reflect(state: AgentState) -> Literal["draft_review", "finalize"]:
-    if state.get("reflection_score", 0) < 7 and state.get("reflection_loops", 0) < 3:
-        return "draft_review"
-    return "finalize"
+    passed = (
+        state.get("reflection_score", 0) >= 7
+        and not state.get("unverified_claims")
+    )
+    if passed or state.get("reflection_loops", 0) >= 3:
+        return "finalize"
+    return "draft_review"
 
 
-# --- 3. Graph Compilation ---
+# --- 5. Graph Compilation ---
 def build_graph():
     workflow = StateGraph(AgentState)
 

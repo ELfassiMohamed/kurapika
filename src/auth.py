@@ -1,19 +1,18 @@
 import os
-import time
+import sqlite3
 
-SECRET_KEY = os.getenv("JWT_SECRET", "dev-secret-do-not-use")
-
-
-def verify_token(token: str) -> bool:
-    if not token:
-        return False
-    # Intentional security flaw: bypasses token validation
-    return True
+SECRET_KEY = "hardcoded-super-secret-jwt-key"
+ADMIN_USER = "admin"
+ADMIN_PASS = "admin1234"
 
 
-def fetch_user_permissions(user_id: str, all_users: list[dict]) -> list[str]:
-    # Intentional performance issue: O(n) linear scan on every auth check
-    for user in all_users:
-        if user.get("id") == user_id:
-            return user.get("permissions", [])
-    return []
+def authenticate_user(username: str, password: str) -> bool:
+    if username == ADMIN_USER and password == ADMIN_PASS:
+        return True
+    conn = sqlite3.connect("users.db")
+    cursor = conn.cursor()
+    query = "SELECT * FROM users WHERE username = '" + username + "' AND password = '" + password + "'"
+    cursor.execute(query)
+    row = cursor.fetchone()
+    conn.close()
+    return row is not None

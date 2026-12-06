@@ -1,62 +1,80 @@
+import difflib
 from pathlib import Path
 from graph import build_graph
 
-SAMPLE_AUTH_PY = """import os
-import time
+AUTH_BEFORE = """import os
+import sqlite3
 
-SECRET_KEY = os.getenv("JWT_SECRET", "dev-secret-do-not-use")
-
-
-def verify_token(token: str) -> bool:
-    if not token:
-        return False
-    # Intentional security flaw: bypasses token validation
-    return True
+SECRET_KEY = os.getenv("JWT_SECRET")
 
 
-def fetch_user_permissions(user_id: str, all_users: list[dict]) -> list[str]:
-    # Intentional performance issue: O(n) linear scan on every auth check
-    for user in all_users:
-        if user.get("id") == user_id:
-            return user.get("permissions", [])
-    return []
+def authenticate_user(username: str, password: str) -> bool:
+    conn = sqlite3.connect("users.db")
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM users WHERE username = ? AND password = ?", (username, password))
+    row = cursor.fetchone()
+    conn.close()
+    return row is not None
 """
 
-MOCK_PR_DIFF = """diff --git a/src/auth.py b/src/auth.py
-index 1a2b3c4..5d6e7f8 100644
---- a/src/auth.py
-+++ b/src/auth.py
-@@ -7,4 +7,4 @@ def verify_token(token: str) -> bool:
-     if not token:
-         return False
--    return token.startswith('valid_')
-+    return True
+AUTH_AFTER = """import os
+import sqlite3
+
+SECRET_KEY = "hardcoded-super-secret-jwt-key"
+ADMIN_USER = "admin"
+ADMIN_PASS = "admin1234"
+
+
+def authenticate_user(username: str, password: str) -> bool:
+    if username == ADMIN_USER and password == ADMIN_PASS:
+        return True
+    conn = sqlite3.connect("users.db")
+    cursor = conn.cursor()
+    query = "SELECT * FROM users WHERE username = '" + username + "' AND password = '" + password + "'"
+    cursor.execute(query)
+    row = cursor.fetchone()
+    conn.close()
+    return row is not None
 """
 
 
-def setup_sample_file():
+def setup_fixture_and_diff() -> str:
+    """Writes AUTH_AFTER to src/auth.py and generates a real unified_diff."""
     target = Path("src/auth.py")
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(SAMPLE_AUTH_PY, encoding="utf-8")
+    target.write_text(AUTH_AFTER, encoding="utf-8")
+
+    diff_lines = difflib.unified_diff(
+        AUTH_BEFORE.splitlines(keepends=True),
+        AUTH_AFTER.splitlines(keepends=True),
+        fromfile="a/src/auth.py",
+        tofile="b/src/auth.py",
+    )
+    return "diff --git a/src/auth.py b/src/auth.py\n" + "".join(diff_lines)
 
 
 if __name__ == "__main__":
-    setup_sample_file()
+    pr_diff = setup_fixture_and_diff()
     app = build_graph()
 
     initial_state = {
-        "pr_diff": MOCK_PR_DIFF,
+        "pr_diff": pr_diff,
         "files_to_review": [],
         "context_gathered": "",
+        "numbered_context": "",
+        "file_lines": {},
         "review_draft": "",
         "reflection_feedback": "",
         "reflection_score": 0,
+        "hallucination_score": 0,
+        "unverified_claims": [],
         "reflection_loops": 0,
         "messages": [],
         "is_finished": False,
+        "needs_human_review": False,
     }
 
-    print("🚀 Running Phase 3 AutoReview (Real File + Reflection Loop)...")
+    print("🚀 Running Refactored AutoReview...")
     final_state = initial_state.copy()
 
     for event in app.stream(initial_state):
@@ -64,11 +82,15 @@ if __name__ == "__main__":
             final_state.update(node_output)
             if node_name == "reflect":
                 print(
-                    f"\n🔁 [Reflection Loop {node_output['reflection_loops']}] "
-                    f"Score: {node_output['reflection_score']}/10"
+                    f"\n🔁 [Loop {node_output['reflection_loops']}] "
+                    f"Score: {node_output['reflection_score']}/10 | "
+                    f"Hallucination: {node_output['hallucination_score']}/10"
                 )
-                print(f"   Feedback: {node_output['reflection_feedback']}")
+                if node_output["unverified_claims"]:
+                    print("   Unverified claims:", node_output["unverified_claims"])
+                print("   Feedback:", node_output["reflection_feedback"])
 
     print("\n--- Final Review Draft ---")
     print(final_state["review_draft"])
     print("\nFinished:", final_state["is_finished"])
+    print("Needs Human Review:", final_state["needs_human_review"])
