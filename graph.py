@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 from typing import Literal, List, Dict, Tuple
 from dotenv import load_dotenv
-from openai import OpenAI, BadRequestError, UnprocessableEntityError
+from openai import OpenAI, APITimeoutError, BadRequestError, UnprocessableEntityError
 from langgraph.graph import StateGraph, END
 from state import AgentState
 
@@ -13,6 +13,7 @@ load_dotenv()
 client = OpenAI(
     base_url=os.environ["AZURE_AI_ENDPOINT"],
     api_key=os.environ["AZURE_AI_API_KEY"],
+    timeout=60.0,
 )
 MODEL_NAME = "Phi-4-mini-instruct"
 
@@ -20,6 +21,7 @@ MODEL_NAME = "Phi-4-mini-instruct"
 # --- 1. Graph Nodes ---
 def parse_diff(state: AgentState) -> dict:
     """Extracts modified file paths from the PR diff without calling the LLM."""
+    print("🔍 [parse_diff] Starting...", flush=True)
     files: List[str] = []
     seen = set()
 
@@ -41,6 +43,7 @@ def parse_diff(state: AgentState) -> dict:
 
 def gather_context(state: AgentState) -> dict:
     """Reads modified files from disk and builds line-numbered grounded context."""
+    print("📂 [gather_context] Starting...", flush=True)
     raw_chunks: List[str] = []
     numbered_chunks: List[str] = []
     file_lines: Dict[str, List[str]] = {}
@@ -76,6 +79,7 @@ def gather_context(state: AgentState) -> dict:
 
 def draft_review(state: AgentState) -> dict:
     """Stateless drafter: builds fresh messages from grounded state fields only."""
+    print("✍️ [draft_review] Starting...", flush=True)
     feedback_block = ""
     if state.get("reflection_feedback"):
         feedback_block = (
@@ -105,13 +109,20 @@ def draft_review(state: AgentState) -> dict:
         },
     ]
 
-    response = client.chat.completions.create(
-        model=MODEL_NAME,
-        messages=messages,
-        temperature=0.2,
-    )
+    try:
+        response = client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=messages,
+            temperature=0.2,
+        )
+        review_text = response.choices[0].message.content or ""
+    except APITimeoutError:
+        print("⚠️ [draft_review] API timeout, marking for human review", flush=True)
+        return {
+            "review_draft": state.get("review_draft", "") or "API timeout while drafting review.",
+            "needs_human_review": True,
+        }
 
-    review_text = response.choices[0].message.content or ""
     return {
         "review_draft": review_text,
         "messages": [{"role": "assistant", "content": review_text}],
@@ -182,12 +193,13 @@ def _parse_critic_output(raw_text: str) -> Tuple[int, int, str]:
 
 
 def _call_critic(messages: List[dict]) -> str:
-    """Calls critic with json_object response_format, falling back if endpoint rejects it."""
+    """Calls critic with json_object response_format and capped max_tokens."""
     try:
         resp = client.chat.completions.create(
             model=MODEL_NAME,
             messages=messages,
             temperature=0.1,
+            max_tokens=300,
             response_format={"type": "json_object"},
         )
         return resp.choices[0].message.content or ""
@@ -196,12 +208,21 @@ def _call_critic(messages: List[dict]) -> str:
             model=MODEL_NAME,
             messages=messages,
             temperature=0.1,
+            max_tokens=300,
         )
         return resp.choices[0].message.content or ""
 
 
 def reflect(state: AgentState) -> dict:
     """Stateless critic: runs deterministic hallucination check + LLM critique."""
+    print("🪞 [reflect] Starting...", flush=True)
+    current_loops = state.get("reflection_loops", 0)
+    if current_loops >= 3:
+        print("🛑 [reflect] Max loops (3) reached; forcing finalize.", flush=True)
+        return {
+            "reflection_loops": current_loops,
+            "needs_human_review": True,
+        }
     draft = state.get("review_draft", "")
     unverified = check_hallucinations(
         draft,
@@ -209,12 +230,25 @@ def reflect(state: AgentState) -> dict:
         state.get("context_gathered", ""),
     )
 
+    if current_loops >= 1:
+        user_content = (
+            f"### Numbered File Context\n{state['numbered_context']}\n\n"
+            f"### Revised Draft Review (Loop {current_loops + 1})\n{draft}\n\n"
+            "Is this revised draft accurate and improved? Check for hallucinations."
+        )
+    else:
+        user_content = (
+            f"### PR Diff\n```diff\n{state['pr_diff']}\n```\n\n"
+            f"### Numbered File Context\n{state['numbered_context']}\n\n"
+            f"### Draft Review\n{draft}"
+        )
+
     messages = [
         {
             "role": "system",
             "content": (
                 "You are a strict Code Review Critic. Evaluate the draft review against the "
-                "numbered file context and PR diff.\n"
+                "numbered file context.\n"
                 "Respond ONLY with valid JSON:\n"
                 '{"score": <int 0-10>, "hallucination_score": <int 0-10>, "feedback": "<concise critique>"}\n'
                 "If JSON is not possible, use:\n"
@@ -223,11 +257,7 @@ def reflect(state: AgentState) -> dict:
         },
         {
             "role": "user",
-            "content": (
-                f"### PR Diff\n```diff\n{state['pr_diff']}\n```\n\n"
-                f"### Numbered File Context\n{state['numbered_context']}\n\n"
-                f"### Draft Review\n{draft}"
-            ),
+            "content": user_content,
         },
     ]
 
@@ -235,6 +265,16 @@ def reflect(state: AgentState) -> dict:
     try:
         raw = _call_critic(messages)
         score, hall_score, feedback = _parse_critic_output(raw)
+    except APITimeoutError:
+        print("⚠️ [reflect] API timeout, marking for human review", flush=True)
+        return {
+            "needs_human_review": True,
+            "reflection_score": 0,
+            "hallucination_score": 0,
+            "unverified_claims": unverified,
+            "reflection_feedback": "API timeout during reflection; marked for human review.",
+            "reflection_loops": current_loops + 1,
+        }
     except ValueError:
         # Retry ONCE with stricter instruction
         retry_messages = messages + [
@@ -250,6 +290,16 @@ def reflect(state: AgentState) -> dict:
         try:
             raw_retry = _call_critic(retry_messages)
             score, hall_score, feedback = _parse_critic_output(raw_retry)
+        except APITimeoutError:
+            print("⚠️ [reflect] API timeout on retry, marking for human review", flush=True)
+            return {
+                "needs_human_review": True,
+                "reflection_score": 0,
+                "hallucination_score": 0,
+                "unverified_claims": unverified,
+                "reflection_feedback": "API timeout during reflection retry; marked for human review.",
+                "reflection_loops": current_loops + 1,
+            }
         except ValueError as exc:
             score, hall_score = 0, 0
             feedback = f"Critic parse failure (marked unverified): {exc}"
@@ -273,6 +323,7 @@ def reflect(state: AgentState) -> dict:
 
 def finalize(state: AgentState) -> dict:
     """Marks the review workflow as finished, adding a banner if unverified."""
+    print("🏁 [finalize] Starting...", flush=True)
     draft = state.get("review_draft", "")
     needs_human = (
         state.get("needs_human_review", False)
@@ -296,7 +347,7 @@ def route_after_reflect(state: AgentState) -> Literal["draft_review", "finalize"
         state.get("reflection_score", 0) >= 7
         and not state.get("unverified_claims")
     )
-    if passed or state.get("reflection_loops", 0) >= 3:
+    if passed or state.get("needs_human_review") or state.get("reflection_loops", 0) >= 3:
         return "finalize"
     return "draft_review"
 
