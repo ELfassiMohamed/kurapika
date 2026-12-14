@@ -12,9 +12,29 @@ load_dotenv()
 client = OpenAI(
     base_url=os.environ["AZURE_AI_ENDPOINT"],
     api_key=os.environ["AZURE_AI_API_KEY"],
-    timeout=60.0,
+    timeout=120.0,
+    # The SDK retries twice by default, so a 60s timeout actually hung for
+    # ~180s (3x60) before raising. A single hard attempt keeps the worst case
+    # at 120s and lets the needs_human_review fallback fire promptly.
+    max_retries=0,
 )
 MODEL_NAME = "Phi-4-mini-instruct"
+
+# Keep the prompt small so a 3.8B model responds quickly and cheaply.
+MAX_CONTEXT_CHARS = 40_000  # ~10k tokens
+MAX_DIFF_CHARS = 20_000
+MAX_OUTPUT_TOKENS = 500
+
+
+def _clip(text: str, budget: int, label: str) -> str:
+    """Hard-cap a prompt section so we never ship megabytes to the model."""
+    if len(text) <= budget:
+        return text
+    print(
+        f"✂️ [draft_review] Truncating {label} from {len(text)} to {budget} chars",
+        flush=True,
+    )
+    return text[:budget] + f"\n... [{label} truncated to stay within prompt budget]"
 
 
 # --- 1. Graph Nodes ---
@@ -68,9 +88,19 @@ def gather_context(state: AgentState) -> dict:
         numbered_chunks.append(f"=== {file_path} ===\n{numbered}")
         log_messages.append({"role": "tool", "tool_call_id": f"call_{idx}", "content": content})
 
+    raw_context = "\n".join(raw_chunks).strip()
+    numbered_context = "\n".join(numbered_chunks).strip()
+    print(
+        f"📏 [gather_context] {len(state.get('files_to_review', []))} file(s): "
+        f"{len(raw_context)} raw chars, {len(numbered_context)} numbered chars",
+        flush=True,
+    )
+
     return {
-        "context_gathered": "\n".join(raw_chunks).strip(),
-        "numbered_context": "\n".join(numbered_chunks).strip(),
+        # Kept at full size: the deterministic hallucination check compares
+        # quotes against this, so truncation here would cause false positives.
+        "context_gathered": raw_context,
+        "numbered_context": numbered_context,
         "file_lines": file_lines,
         "messages": log_messages,
     }
@@ -79,6 +109,16 @@ def gather_context(state: AgentState) -> dict:
 def draft_review(state: AgentState) -> dict:
     """Stateless single-pass drafter: builds fresh messages from grounded state fields."""
     print("✍️ [draft_review] Starting...", flush=True)
+    diff_text = _clip(state["pr_diff"], MAX_DIFF_CHARS, "diff")
+    context_text = _clip(
+        state["numbered_context"] or "(none)", MAX_CONTEXT_CHARS, "file context"
+    )
+    print(
+        f"📏 [draft_review] prompt size: {len(diff_text)} diff chars + "
+        f"{len(context_text)} context chars",
+        flush=True,
+    )
+
     messages = [
         {
             "role": "system",
@@ -94,8 +134,8 @@ def draft_review(state: AgentState) -> dict:
         {
             "role": "user",
             "content": (
-                f"### PR Diff\n```diff\n{state['pr_diff']}\n```\n\n"
-                f"### Numbered File Context\n{state['numbered_context'] or '(none)'}"
+                f"### PR Diff\n```diff\n{diff_text}\n```\n\n"
+                f"### Numbered File Context\n{context_text}"
             ),
         },
     ]
@@ -105,12 +145,19 @@ def draft_review(state: AgentState) -> dict:
             model=MODEL_NAME,
             messages=messages,
             temperature=0.2,
+            max_tokens=MAX_OUTPUT_TOKENS,
         )
         review_text = response.choices[0].message.content or ""
     except APITimeoutError:
         print("⚠️ [draft_review] API timeout, marking for human review", flush=True)
         return {
             "review_draft": "API timeout while drafting review.",
+            "needs_human_review": True,
+        }
+    except Exception as exc:  # noqa: BLE001 - never let a draft failure kill the run
+        print(f"⚠️ [draft_review] API error ({exc}), marking for human review", flush=True)
+        return {
+            "review_draft": f"API error while drafting review: {exc}",
             "needs_human_review": True,
         }
 
