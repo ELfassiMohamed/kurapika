@@ -1,6 +1,8 @@
+import argparse
 import difflib
 from pathlib import Path
 from graph import build_graph
+from github_client import fetch_pr_diff, post_pr_comment
 
 AUTH_BEFORE = """import os
 import sqlite3
@@ -38,7 +40,7 @@ def authenticate_user(username: str, password: str) -> bool:
 """
 
 
-def setup_fixture_and_diff() -> str:
+def setup_local_fixture() -> str:
     """Writes AUTH_AFTER to src/auth.py and generates a real unified_diff."""
     target = Path("src/auth.py")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -53,10 +55,33 @@ def setup_fixture_and_diff() -> str:
     return "diff --git a/src/auth.py b/src/auth.py\n" + "".join(diff_lines)
 
 
-if __name__ == "__main__":
-    pr_diff = setup_fixture_and_diff()
-    app = build_graph()
+def parse_args():
+    parser = argparse.ArgumentParser(description="AutoReview: Single-pass AI PR Reviewer")
+    parser.add_argument(
+        "--mode",
+        choices=["local", "github"],
+        default="local",
+        help="Run against local fixture files or a live GitHub PR (default: local)",
+    )
+    parser.add_argument("--owner", help="GitHub repository owner (required for --mode github)")
+    parser.add_argument("--repo", help="GitHub repository name (required for --mode github)")
+    parser.add_argument("--pr-number", type=int, help="GitHub PR number (required for --mode github)")
+    return parser.parse_args()
 
+
+if __name__ == "__main__":
+    args = parse_args()
+
+    if args.mode == "github":
+        if not (args.owner and args.repo and args.pr_number):
+            raise SystemExit("Error: --owner, --repo, and --pr-number are required for --mode github")
+        print(f"🌐 Fetching PR #{args.pr_number} from {args.owner}/{args.repo}...")
+        pr_diff = fetch_pr_diff(args.owner, args.repo, args.pr_number)
+    else:
+        print("🧪 Using local fixture (src/auth.py)...")
+        pr_diff = setup_local_fixture()
+
+    app = build_graph()
     initial_state = {
         "pr_diff": pr_diff,
         "files_to_review": [],
@@ -64,33 +89,26 @@ if __name__ == "__main__":
         "numbered_context": "",
         "file_lines": {},
         "review_draft": "",
-        "reflection_feedback": "",
-        "reflection_score": 0,
-        "hallucination_score": 0,
         "unverified_claims": [],
-        "reflection_loops": 0,
         "messages": [],
         "is_finished": False,
         "needs_human_review": False,
     }
 
-    print("🚀 Running Refactored AutoReview...")
-    final_state = initial_state.copy()
+    print("🚀 Running Single-Pass AutoReview...")
+    final_state = app.invoke(initial_state)
 
-    for event in app.stream(initial_state):
-        for node_name, node_output in event.items():
-            final_state.update(node_output)
-            if node_name == "reflect":
-                print(
-                    f"\n🔁 [Loop {node_output['reflection_loops']}] "
-                    f"Score: {node_output['reflection_score']}/10 | "
-                    f"Hallucination: {node_output['hallucination_score']}/10"
-                )
-                if node_output["unverified_claims"]:
-                    print("   Unverified claims:", node_output["unverified_claims"])
-                print("   Feedback:", node_output["reflection_feedback"])
-
-    print("\n--- Final Review Draft ---")
+    print("\n--- Final Review ---")
     print(final_state["review_draft"])
+    if final_state["unverified_claims"]:
+        print("\n--- Unverified Claims ---")
+        for claim in final_state["unverified_claims"]:
+            print(f"- {claim}")
+
     print("\nFinished:", final_state["is_finished"])
     print("Needs Human Review:", final_state["needs_human_review"])
+
+    if args.mode == "github":
+        print(f"\n💬 Posting review comment to {args.owner}/{args.repo}#{args.pr_number}...")
+        result = post_pr_comment(args.owner, args.repo, args.pr_number, final_state["review_draft"])
+        print(f"✅ Comment posted: {result.get('html_url')}")
